@@ -29,6 +29,18 @@ first time it starts. The database is intentionally not ignored by Git.
   and a new `Active` allocation is created.
 - View guide workload, available capacity, active allocations, and teams that
   do not have an active guide.
+- Edit or delete guides and teams. A guide's maximum cannot be lower than its
+  current number of active teams.
+- Guides with active teams cannot be deleted; reassign or remove those
+  allocations first. Deleting a guide with no active teams removes its past
+  allocation records. Deleting a team removes that team and all its allocation
+  records.
+- Remove a team's active allocation to mark it `Removed` and make the team
+  unallocated.
+- Reset all guides, teams, and allocations after confirmation.
+- Download CSV reports for guide workload, registered project teams, and
+  allocation history. Allocation history exports include guide and team names,
+  project titles, allocation dates, and allocation statuses.
 - Validate required text and positive whole-number fields. Database writes use
   parameterized SQL queries.
 
@@ -38,5 +50,3 @@ An AI coding assistant helped draft the project structure, implementation, and
 documentation. The code is kept small and uses standard Python and SQLite
 features so it can be reviewed and modified by a beginner. Review the code and
 test it with your own project data before relying on it.
-
-CSV export is not included.
