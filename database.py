@@ -53,6 +53,13 @@ def init_db():
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_allocation_per_team
             ON allocations(team_id)
             WHERE status = 'Active';
+
+            CREATE TABLE IF NOT EXISTS students (
+                student_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usn TEXT NOT NULL UNIQUE,
+                student_name TEXT NOT NULL,
+                team_id INTEGER NULL REFERENCES teams(team_id) ON DELETE SET NULL
+            );
             """
         )
 
@@ -83,10 +90,35 @@ def init_db():
 
 
 def _required_text(value, label):
-    """Return trimmed text or raise a clear validation error."""
+    """Return normalized text or reject blank, short, or Swagger placeholder values."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} is required.")
-    return value.strip()
+    normalized = value.strip()
+    if normalized.casefold() == "string":
+        raise ValueError(f'{label} cannot be the placeholder value "string".')
+    if len(normalized) < 2:
+        raise ValueError(f"{label} must contain at least 2 characters.")
+    return normalized
+
+
+def _is_valid_text(value):
+    """Check persisted text against the same rules as new input."""
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip()
+    return len(normalized) >= 2 and normalized.casefold() != "string"
+
+
+def _has_valid_text(row, *fields):
+    return all(_is_valid_text(row[field]) for field in fields)
+
+
+def _normalized_record(row, *fields):
+    normalized = dict(row)
+    for field in fields:
+        if isinstance(normalized[field], str):
+            normalized[field] = normalized[field].strip()
+    return normalized
 
 
 def _positive_integer(value, label):
@@ -110,13 +142,14 @@ def add_guide(guide_name, department, area_of_expertise, max_teams):
     limit = _positive_integer(max_teams, "Maximum active teams")
 
     with get_connection() as connection:
-        connection.execute(
+        cursor = connection.execute(
             """
             INSERT INTO guides (guide_name, department, area_of_expertise, max_teams)
             VALUES (?, ?, ?, ?)
             """,
             (name, dept, expertise, limit),
         )
+        return cursor.lastrowid
 
 
 def add_team(team_name, project_title, domain, member_count):
@@ -127,13 +160,14 @@ def add_team(team_name, project_title, domain, member_count):
     members = _positive_integer(member_count, "Number of members")
 
     with get_connection() as connection:
-        connection.execute(
+        cursor = connection.execute(
             """
             INSERT INTO teams (team_name, project_title, domain, member_count)
             VALUES (?, ?, ?, ?)
             """,
             (name, title, team_domain, members),
         )
+        return cursor.lastrowid
 
 
 def _get_guide(connection, guide_id):
@@ -306,11 +340,21 @@ def update_team(team_id, team_name, project_title, domain, member_count):
     members = _positive_integer(member_count, "Number of members")
 
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         team = connection.execute(
             "SELECT team_id FROM teams WHERE team_id = ?", (team_id,)
         ).fetchone()
         if team is None:
             raise ValueError("The selected team does not exist.")
+        assigned_count = connection.execute(
+            "SELECT COUNT(*) AS student_count FROM students WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()["student_count"]
+        if members < assigned_count:
+            raise ValueError(
+                "Member count cannot be below the number of students assigned "
+                f"to this team ({assigned_count})."
+            )
         connection.execute(
             """
             UPDATE teams
@@ -331,6 +375,9 @@ def delete_team(team_id):
         ).fetchone()
         if team is None:
             raise ValueError("The selected team does not exist.")
+        connection.execute(
+            "UPDATE students SET team_id = NULL WHERE team_id = ?", (team_id,)
+        )
         connection.execute(
             "DELETE FROM allocations WHERE team_id = ?", (team_id,)
         )
@@ -358,15 +405,164 @@ def remove_team_allocation(team_id):
 
 
 def reset_all_data():
-    """Delete all allocations, teams, and guides."""
+    """Delete all students, allocations, teams, and guides."""
     with get_connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM students")
         connection.execute("DELETE FROM allocations")
         connection.execute("DELETE FROM teams")
         connection.execute("DELETE FROM guides")
         connection.execute("DELETE FROM sqlite_sequence "
-                           "WHERE name IN (?, ?, ?)",
-                          ("allocations", "teams", "guides"))
+                           "WHERE name IN (?, ?, ?, ?)",
+                           ("students", "allocations", "teams", "guides"))
+
+
+def add_student(usn, student_name):
+    """Add an unassigned student."""
+    student_usn = _required_text(usn, "USN")
+    name = _required_text(student_name, "Student name")
+    try:
+        with get_connection() as connection:
+            cursor = connection.execute(
+                "INSERT INTO students (usn, student_name) VALUES (?, ?)",
+                (student_usn, name),
+            )
+            return cursor.lastrowid
+    except sqlite3.IntegrityError as error:
+        if "students.usn" in str(error):
+            raise ValueError("A student with this USN already exists.") from error
+        raise
+
+
+def get_students():
+    """Return all students and their current team details, if assigned."""
+    students = _fetch_all(
+        """
+        SELECT s.student_id, s.usn, s.student_name, s.team_id,
+               t.team_name, t.project_title
+        FROM students AS s
+        LEFT JOIN teams AS t ON t.team_id = s.team_id
+        ORDER BY s.student_name, s.student_id
+        """
+    )
+    return [
+        _normalized_record(
+            student,
+            "usn",
+            "student_name",
+            "team_name",
+            "project_title",
+        )
+        for student in students
+        if _has_valid_text(student, "usn", "student_name")
+        and (
+            student["team_id"] is None
+            or _has_valid_text(student, "team_name", "project_title")
+        )
+    ]
+
+
+def get_students_for_team(team_id):
+    """Return students assigned to a team."""
+    team_id = _positive_integer(team_id, "Team")
+    valid_team_ids = {team["team_id"] for team in get_teams()}
+    if team_id not in valid_team_ids:
+        return []
+    students = _fetch_all(
+        """
+        SELECT student_id, usn, student_name, team_id
+        FROM students
+        WHERE team_id = ?
+        ORDER BY student_name, student_id
+        """,
+        (team_id,),
+    )
+    return [
+        _normalized_record(student, "usn", "student_name")
+        for student in students
+        if _has_valid_text(student, "usn", "student_name")
+    ]
+
+
+def update_student(student_id, usn, student_name):
+    """Edit a student's USN and name without changing their team assignment."""
+    student_id = _positive_integer(student_id, "Student")
+    student_usn = _required_text(usn, "USN")
+    name = _required_text(student_name, "Student name")
+    with get_connection() as connection:
+        student = connection.execute(
+            "SELECT student_id FROM students WHERE student_id = ?",
+            (student_id,),
+        ).fetchone()
+        if student is None:
+            raise ValueError("The selected student does not exist.")
+        try:
+            connection.execute(
+                "UPDATE students SET usn = ?, student_name = ? "
+                "WHERE student_id = ?",
+                (student_usn, name, student_id),
+            )
+        except sqlite3.IntegrityError as error:
+            if "students.usn" in str(error):
+                raise ValueError(
+                    "A student with this USN already exists."
+                ) from error
+            raise
+
+
+def delete_student(student_id):
+    """Delete a student."""
+    student_id = _positive_integer(student_id, "Student")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "DELETE FROM students WHERE student_id = ?", (student_id,)
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("The selected student does not exist.")
+
+
+def assign_student_to_team(student_id, team_id):
+    """Assign a student to a team while enforcing its member capacity."""
+    student_id = _positive_integer(student_id, "Student")
+    team_id = _positive_integer(team_id, "Team")
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        student = connection.execute(
+            "SELECT student_id, team_id FROM students WHERE student_id = ?",
+            (student_id,),
+        ).fetchone()
+        if student is None:
+            raise ValueError("The selected student does not exist.")
+        team = connection.execute(
+            "SELECT team_id, member_count FROM teams WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()
+        if team is None:
+            raise ValueError("The selected team does not exist.")
+        if student["team_id"] == team_id:
+            return
+        assigned_count = connection.execute(
+            "SELECT COUNT(*) AS student_count FROM students WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()["student_count"]
+        if assigned_count >= team["member_count"]:
+            raise ValueError("This team has reached its student capacity.")
+        connection.execute(
+            "UPDATE students SET team_id = ? WHERE student_id = ?",
+            (team_id, student_id),
+        )
+
+
+def remove_student_from_team(student_id):
+    """Remove a student's team assignment."""
+    student_id = _positive_integer(student_id, "Student")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE students SET team_id = NULL WHERE student_id = ?",
+            (student_id,),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("The selected student does not exist.")
 
 
 def _fetch_all(query, parameters=()):
@@ -377,59 +573,92 @@ def _fetch_all(query, parameters=()):
 
 
 def get_guides():
-    return _fetch_all(
+    guides = _fetch_all(
         """
         SELECT guide_id, guide_name, department, area_of_expertise, max_teams
         FROM guides ORDER BY guide_name, guide_id
         """
     )
+    return [
+        _normalized_record(
+            guide, "guide_name", "department", "area_of_expertise"
+        )
+        for guide in guides
+        if _has_valid_text(
+            guide, "guide_name", "department", "area_of_expertise"
+        )
+    ]
 
 
 def get_teams():
-    return _fetch_all(
+    teams = _fetch_all(
         """
         SELECT team_id, team_name, project_title, domain, member_count
         FROM teams ORDER BY team_name, team_id
         """
     )
+    return [
+        _normalized_record(team, "team_name", "project_title", "domain")
+        for team in teams
+        if _has_valid_text(team, "team_name", "project_title", "domain")
+    ]
 
 
 def get_guide_workload():
     """Show each guide's current active count and remaining capacity."""
-    return _fetch_all(
+    guides = get_guides()
+    valid_guide_ids = {guide["guide_id"] for guide in guides}
+    valid_team_ids = {team["team_id"] for team in get_teams()}
+    active_allocations = _fetch_all(
         """
-        SELECT g.guide_name, g.department, g.max_teams,
-               COUNT(a.allocation_id) AS active_teams,
-               g.max_teams - COUNT(a.allocation_id) AS available_slots
-        FROM guides AS g
-        LEFT JOIN allocations AS a
-          ON a.guide_id = g.guide_id AND a.status = 'Active'
-        GROUP BY g.guide_id, g.guide_name, g.department, g.max_teams
-        ORDER BY g.guide_name, g.guide_id
+        SELECT guide_id, team_id
+        FROM allocations
+        WHERE status = 'Active'
         """
     )
+    active_counts = {guide_id: 0 for guide_id in valid_guide_ids}
+    for allocation in active_allocations:
+        if (
+            allocation["guide_id"] in valid_guide_ids
+            and allocation["team_id"] in valid_team_ids
+        ):
+            active_counts[allocation["guide_id"]] += 1
+
+    return [
+        {
+            "guide_name": guide["guide_name"],
+            "department": guide["department"],
+            "max_teams": guide["max_teams"],
+            "active_teams": active_counts[guide["guide_id"]],
+            "available_slots": (
+                guide["max_teams"] - active_counts[guide["guide_id"]]
+            ),
+        }
+        for guide in guides
+    ]
 
 
 def get_unallocated_teams():
-    """Return teams without an Active allocation."""
-    return _fetch_all(
-        """
-        SELECT t.team_id, t.team_name, t.project_title, t.domain, t.member_count
-        FROM teams AS t
-        LEFT JOIN allocations AS a
-          ON a.team_id = t.team_id AND a.status = 'Active'
-        WHERE a.allocation_id IS NULL
-        ORDER BY t.team_name, t.team_id
-        """
-    )
+    """Return valid teams without any Active allocation."""
+    active_team_ids = {
+        row["team_id"]
+        for row in _fetch_all(
+            "SELECT DISTINCT team_id FROM allocations WHERE status = 'Active'"
+        )
+    }
+    return [
+        team for team in get_teams() if team["team_id"] not in active_team_ids
+    ]
 
 
 def get_active_allocations():
-    """Return active team and guide details for the allocation screen."""
-    return _fetch_all(
+    """Return active allocations whose guide and team details are valid."""
+    valid_guide_ids = {guide["guide_id"] for guide in get_guides()}
+    valid_team_ids = {team["team_id"] for team in get_teams()}
+    allocations = _fetch_all(
         """
-        SELECT a.team_id, a.allocated_date, t.team_name, t.project_title,
-               g.guide_name
+        SELECT a.guide_id, a.team_id, a.allocated_date,
+               t.team_name, t.project_title, g.guide_name
         FROM allocations AS a
         JOIN teams AS t ON t.team_id = a.team_id
         JOIN guides AS g ON g.guide_id = a.guide_id
@@ -437,11 +666,25 @@ def get_active_allocations():
         ORDER BY t.team_name, t.team_id
         """
     )
+    return [
+        {
+            key: value
+            for key, value in _normalized_record(
+                allocation, "team_name", "project_title", "guide_name"
+            ).items()
+            if key != "guide_id"
+        }
+        for allocation in allocations
+        if allocation["guide_id"] in valid_guide_ids
+        and allocation["team_id"] in valid_team_ids
+    ]
 
 
 def get_all_allocations():
     """Return all allocation history with guide and team names."""
-    return _fetch_all(
+    valid_guide_ids = {guide["guide_id"] for guide in get_guides()}
+    valid_team_ids = {team["team_id"] for team in get_teams()}
+    allocations = _fetch_all(
         """
         SELECT a.allocation_id, a.guide_id, g.guide_name,
                a.team_id, t.team_name, t.project_title,
@@ -452,3 +695,11 @@ def get_all_allocations():
         ORDER BY a.allocated_date DESC, a.allocation_id DESC
         """
     )
+    return [
+        _normalized_record(
+            allocation, "guide_name", "team_name", "project_title"
+        )
+        for allocation in allocations
+        if allocation["guide_id"] in valid_guide_ids
+        and allocation["team_id"] in valid_team_ids
+    ]
